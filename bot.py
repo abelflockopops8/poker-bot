@@ -50,6 +50,29 @@ for position in RANGES:
     for tier in RANGES[position]:
         RANGES[position][tier] = set(RANGES[position][tier].split())
 
+# Build the full set of 169 preflop hand classes.
+# Every class missing from crazy / strong / mid is explicitly weak.
+ALL_HANDS = set()
+for i in range(len(RANKS)):
+    for j in range(len(RANKS)):
+        if i == j:
+            ALL_HANDS.add(RANKS[i] + RANKS[i])
+        elif i > j:
+            ALL_HANDS.add(RANKS[i] + RANKS[j] + "s")
+            ALL_HANDS.add(RANKS[i] + RANKS[j] + "o")
+
+for position in RANGES:
+    used = set()
+    for tier in ("crazy", "strong", "mid"):
+        overlap = used & RANGES[position][tier]
+        if overlap:
+            raise ValueError("Duplicate hands in " + position + ": " + str(overlap))
+        used.update(RANGES[position][tier])
+    if not used.issubset(ALL_HANDS):
+        raise ValueError("Unknown hand labels in " + position)
+    RANGES[position]["weak"] = ALL_HANDS - used
+    assert sum(len(RANGES[position][tier]) for tier in ("crazy", "strong", "mid", "weak")) == 169
+
 # Best-effort in-memory history; the engine may restart our process.
 # Action logs from the current state remain the reliable source.
 OPPONENTS = {}
@@ -100,7 +123,7 @@ def hand_strength(cards, position):
     """Return crazy, strong, mid, or weak for this position."""
     h = hand_code(cards)
     ranges = RANGES.get(position, RANGES["UTG"])
-    for tier in ("crazy", "strong", "mid"):
+    for tier in ("crazy", "strong", "mid", "weak"):
         if h in ranges[tier]:
             return tier
     return "weak"
