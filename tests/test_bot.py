@@ -89,6 +89,15 @@ class V6Tests(unittest.TestCase):
                 without_check = bot.postflop_v6(s)
                 self.assertEqual(without_check["action"], "call")
 
+    def test_thin_value_board_texture(self):
+        clean = state(["Kc", "Qd"], ["Qh", "Th", "As", "9c", "9d"])
+        dangerous = state(["Kc", "Qd"], ["Qh", "Th", "Ah", "9c", "9h"])
+        # A made hand can value bet selectively on safe textures,
+        # but not into an obvious four-flush without a blocker.
+        report = {"category": 2, "percentile": 0.91}
+        self.assertGreater(bot.thin_value_profile(clean, report, 0.79, 0), 0)
+        self.assertEqual(bot.thin_value_profile(dangerous, report, 0.79, 0), 0)
+
     def test_free_weak_hand_checks(self):
         s = state(["8s", "9h"], ["2h", "4c", "Ks", "Ah", "Ad"])
         started = time.perf_counter()
