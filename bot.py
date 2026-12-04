@@ -818,6 +818,15 @@ def postflop_v5(state):
     underpair = (hero[0][0] == hero[1][0]
                  and VALUES[hero[0][0]] < board_top
                  and category <= 1)
+    board_pair = any(board[i][0] == board[j][0]
+                     for i in range(len(board)) for j in range(i + 1, len(board)))
+    hole_pair = hero[0][0] == hero[1][0]
+    hit_board = any(c[0] == b[0] for c in hero for b in board)
+    weak_pair = (category == 1 and
+                 (underpair or (board_pair and not hit_board and not hole_pair)))
+    # Draws are evaluated separately from made hands; a high-card flush
+    # draw is still a speculative hand, not a value bet.
+    drawing = bool(draw_potential(tuple(hero) + tuple(board), len(board)))
 
     # Against an actual raise, require more evidence of equity. A player's
     # raise is not merely another call; the future price can be larger.
@@ -840,6 +849,35 @@ def postflop_v5(state):
             if action and random.random() < 0.15:
                 return action
         return {"action": "call"}
+
+    # No bet to face: make CHECK the overwhelmingly likely default
+    # with air or a weak pair. Our broad equity model can overestimate
+    # showdown value against opponents who continue versus a bet.
+    if category == 0:
+        # Rare exploratory semi-bluff with an actual draw, only against a
+        # known folder who has not repeatedly called. Never river bluff
+        # by default; don't keep barreling a missed draw.
+        if (drawing and street_index < 2 and n == 1
+                and resistance == 0 and my_bets == 0 and stack > 12 * big_blind(state)):
+            profile = player_style(opponents[0]["bot_id"])
+            if (profile["observations"] >= 20
+                    and profile["fold"] > 0.43
+                    and random.random() < 0.035):
+                action = raise_to(state, 0.34)
+                if action:
+                    return action
+        return {"action": "check"}
+
+    if weak_pair:
+        # E.g. pocket 88 on Q-J-5-4-2 or just a pair on the board:
+        # almost always bluff-catch/check rather than lead for value.
+        if (street_index == 0 and n == 1 and my_bets == 0
+                and resistance == 0 and conservative > 0.80
+                and random.random() < 0.025):
+            action = raise_to(state, 0.34)
+            if action:
+                return action
+        return {"action": "check"}
 
     # With no money to call, checking always keeps our option to win the
     # current pot. Do not treat check as an EV=0 action.
@@ -876,9 +914,13 @@ def postflop_v5(state):
 
     # Do not keep firing after the table repeatedly calls our value bets.
     # Small, infrequent semi-bluffs remain possible against actual folders.
-    value_threshold = (0.67 + 0.06 * street_index
-                       + 0.035 * min(3, resistance)
+    value_threshold = (0.71 + 0.06 * street_index
+                       + 0.040 * min(3, resistance)
                        + 0.05 * max(0, n - 1))
+    # One-pair hands typically gain more by checking than by reopening
+    # the pot unless they are especially strong versus the current range.
+    if category == 1:
+        value_threshold = max(value_threshold, 0.86 + 0.02 * street_index)
     if underpair:
         value_threshold = max(value_threshold, 0.90)
     value_threshold = min(0.95, value_threshold)
@@ -924,8 +966,10 @@ def postflop_v5(state):
     pool = [(a, v) for a, v in candidates if v >= best_ev - tolerance]
     pick = mixed_choice(pool, max(2.0, 0.023 * pot))
     if pick["action"] != "check":
-        max_bet_frequency = (0.76 if conservative > 0.88 else
-                             0.52 if conservative >= value_threshold else 0.08)
+        max_bet_frequency = (0.65 if conservative > 0.90 else
+                             0.40 if conservative >= value_threshold else 0.04)
+        if category == 1:
+            max_bet_frequency *= 0.40
         max_bet_frequency *= 0.65 ** min(3, my_bets)
         max_bet_frequency *= 0.78 ** min(3, resistance)
         if random.random() > max_bet_frequency:
