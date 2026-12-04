@@ -2,7 +2,7 @@ name: Validate Abel v6
 
 on:
   push:
-    branches: [abel-dynamic-postflop-v6]
+    branches: [abel-dynamic-postflop-v6, abel-thin-value-v7]
   workflow_dispatch:
 
 jobs:
