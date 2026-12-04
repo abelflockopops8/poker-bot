@@ -242,6 +242,106 @@ def act(state, action, bb, size=2.5):
     return {"action": "check"} if owed == 0 else {"action": "fold"}
 
 
+# Weak hands are included in every position's 169-hand partition above.
+# They are playable only with SMALL, situation-dependent mixing frequencies.
+# Rates are starting heuristics for benchmarking, not solved GTO frequencies.
+WEAK_OPEN_BASE = {"UTG": 0.003, "HJ": 0.010, "CO": 0.026,
+                  "BTN": 0.050, "SB": 0.036, "BB": 0.000}
+
+
+def weak_hand_quality(hand):
+    """0..1: prefer suited, connected, high-card and near-boundary hands."""
+    if len(hand) == 2:
+        return 0.80
+    high, low = VALUES[hand[0]], VALUES[hand[1]]
+    gap = max(0, high - low - 1)
+    quality = 0.10 + 0.26 * (hand.endswith("s")) + 0.22 * (gap == 0)
+    quality += 0.11 * (gap == 1) + 0.16 * (high == 14)
+    quality += 0.09 * (high >= 12) + 0.09 * (low >= 8)
+    return min(1.0, quality)
+
+
+def weak_preflop_action(state, position, bb, effective, raises,
+                        limpers, last_raiser, my_actions, size):
+    """Mix weak starts conservatively; preserve free BB checks.
+
+    Low frequency opens protect against being too predictable. A small
+    amount of BB/BTN/SB defense against modest single raises protects
+    against loose blind steals. Do not defend costly multi-raises.
+    """
+    owed = int(state.get("amount_owed", 0))
+    stack = int(state.get("your_stack", 0))
+    hand = hand_code(state["your_cards"])
+    quality = weak_hand_quality(hand)
+    depth = effective / max(1, bb)
+
+    # In the big blind, a free flop is always preferable to folding.
+    if owed == 0 and position == "BB":
+        return {"action": "check"}
+
+    # With short stacks, don't invest chips with speculative weak hands.
+    if depth <= 12 or stack <= 0:
+        return act(state, "fold", bb)
+
+    style = None
+    for player in state.get("players", []):
+        if player.get("seat") == last_raiser:
+            style = player_style(player.get("bot_id"))
+            break
+    # Evidence that the raiser's range is wide; shrink to the population
+    # prior until there have been enough observed hands.
+    loose = (style is not None and style["observations"] >= 12
+             and style["looseness"] > 0.49)
+    tight = (style is not None and style["observations"] >= 12
+             and style["looseness"] < 0.30)
+
+    if raises >= 2:
+        return act(state, "fold", bb)
+
+    if raises == 1:
+        # Calling when price is cheap and position is favorable. The full
+        # postflop equity model handles decisions after the flop.
+        if position not in ("BB", "BTN", "SB"):
+            return act(state, "fold", bb)
+        if owed > 3 * bb or owed > 0.07 * effective or my_actions > 0:
+            return act(state, "fold", bb)
+        pot = max(1, int(state.get("pot", 0)))
+        required = owed / (pot + owed)
+        base = {"BB": 0.12, "BTN": 0.040, "SB": 0.020}[position]
+        frequency = base * (0.50 + quality)
+        frequency *= 1.65 if loose else (0.50 if tight else 1.0)
+        if required > 0.32:
+            frequency *= 0.35
+        # Ultra-rare light 3-bet as a positional bluff with good blockers;
+        # never take this line against large raises or all-ins.
+        bluff_raise = (position in ("BB", "BTN") and quality >= 0.62
+                       and owed <= 2.5 * bb and not tight and depth >= 35)
+        if bluff_raise and random.random() < 0.009:
+            return act(state, "raise", bb, 3.0)
+        return act(state, "call" if random.random() < min(0.25, frequency)
+                   else "fold", bb)
+
+    # No raise: opening weak hands occurs mainly on CO/BTN/SB.
+    # Don't invest more if we already voluntarily acted this hand.
+    if my_actions:
+        return act(state, "fold", bb)
+    rate = WEAK_OPEN_BASE[position] * (0.45 + quality)
+    if limpers:
+        rate *= 0.52
+    if depth < 22:
+        rate *= 0.40
+    if position == "BTN":
+        # Favor attacking blinds which demonstrably fold often.
+        blinds = [p for p in state.get("players", [])
+                  if p.get("seat") != state.get("seat_to_act")
+                  and not p.get("is_folded")]
+        known = [player_style(p.get("bot_id")) for p in blinds]
+        if known and all(k["observations"] >= 12 for k in known):
+            rate *= 1.30 if sum(k["fold"] for k in known) / len(known) > 0.48 else 1.0
+    return act(state, "raise" if random.random() < min(0.075, rate)
+               else "fold", bb, size)
+
+
 def preflop(state):
     """Use position, tier, stack depth and prior raises for mixed actions."""
     position = get_position(state)
@@ -260,6 +360,10 @@ def preflop(state):
     if position == "SB":
         size = 3.0
     size += min(3, limpers)
+
+    if tier == "weak":
+        return weak_preflop_action(state, position, bb, effective, raises,
+                                   limpers, last_raiser, my_actions, size)
 
     # Short stacks: avoid speculative calls; raise/shove stronger ranges.
     if depth <= 12:
