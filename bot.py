@@ -604,6 +604,10 @@ def weighted_range(state, player, blocked):
     acts = current_actions(state, player["seat"])
     last = acts[-1].get("action") if acts else None
     raise_count = sum(a.get("action") in ("raise", "all_in") for a in acts)
+    call_count = sum(a.get("action") == "call" for a in acts)
+    # Blind completions may account for one call; later calls add evidence
+    # of a made hand or a draw without ruling out any bluff or weak hand.
+    repeat_calls = max(0, call_count - 1)
     bb = big_blind(state)
     max_bet = max((int(a.get("amount") or 0) for a in acts
                    if a.get("action") in ("raise", "all_in")), default=0)
@@ -644,6 +648,13 @@ def weighted_range(state, player, blocked):
                 weight *= (0.65 + 0.32 * min(4, category) + 0.23 * draws)
             else:
                 weight *= (0.68 + 0.26 * min(3, category) + 0.23 * draws)
+            if repeat_calls:
+                # A player who calls on multiple streets is unlikely to
+                # hold complete air, especially when the board is dry.
+                strength_factor = (0.78 if category == 0 and not draws
+                                   else 1.04 + 0.17 * min(3, category)
+                                   + 0.12 * draws)
+                weight *= strength_factor ** min(3, repeat_calls)
         candidates.append((a, b))
         weights.append(max(0.0001, weight))
     return candidates, list(accumulate(weights))
@@ -753,69 +764,178 @@ def mixed_choice(candidates, temperature):
     return candidates[-1][0]
 
 
-def postflop_v4(state):
-    equity, trials, stderr = showdown_equity(state)
-    owed = min(int(state.get("amount_owed", 0)), int(state.get("your_stack", 0)))
-    stack = int(state.get("your_stack", 0))
+def current_hand_resistance(state):
+    """Count observable resistance and aggression without assuming streets
+    that FullHouse does not encode in action_log.
+
+    Re-evaluated at EVERY decision, even on a different board/street.
+    """
+    me = state["seat_to_act"]
+    others = [p for p in state.get("players", [])
+              if p["seat"] != me and not p.get("is_folded")]
+    my_actions = current_actions(state, me)
+    opp_actions = [a for p in others for a in current_actions(state, p["seat"])]
+    calls = sum(a["action"] == "call" for a in opp_actions)
+    raises = sum(a["action"] in ("raise", "all_in") for a in opp_actions)
+    my_bets = sum(a["action"] in ("raise", "all_in") for a in my_actions)
+    return calls, raises, my_bets
+
+
+def stage_postflop(state):
+    """Separate action frequencies by board stage; never carry a fixed
+    aggression decision from flop to turn or river."""
+    street = state.get("street", "")
+    return {"flop": 0, "turn": 1, "river": 2}.get(street, 0)
+
+
+def postflop_v5(state):
+    equity, trials, error = showdown_equity(state)
     pot = max(1, int(state.get("pot", 0)))
+    owed = min(int(state.get("your_stack", 0)),
+               max(0, int(state.get("amount_owed", 0))))
+    stack = int(state.get("your_stack", 0))
+    board = state.get("community_cards", [])
+    hero = state["your_cards"]
+    street_index = stage_postflop(state)
     opponents = [p for p in state.get("players", [])
-                 if p.get("seat") != state.get("seat_to_act") and not p.get("is_folded")]
+                 if p.get("seat") != state.get("seat_to_act")
+                 and not p.get("is_folded")]
     n = len(opponents)
-    # Multiway opponents and future action increase risk; use confidence shrinkage.
-    conservative = max(0.0, equity - min(0.07, 0.7 * stderr)
-                       - 0.012 * max(0, n - 1))
+    calls, raises, my_bets = current_hand_resistance(state)
+    # Public histories do not reliably tag streets; these are deliberately
+    # modest penalties based on the entire current hand's resistance.
+    resistance = max(0, calls - 1) + max(0, raises - 1)
+    uncertainty = min(0.06, 0.80 * error)
+    conservative = max(0.0, equity - uncertainty
+                       - 0.012 * max(0, n - 1)
+                       - 0.010 * street_index)
     pot_odds = owed / (pot + owed) if owed else 0.0
-    # Check/call EV is approximate; future betting and side pots are not solved.
-    call_ev = conservative * (pot + owed) - owed
-    # Include folding as a zero-EV alternative against a bet.
-    # This leaves room for +EV bluffs when call EV is negative.
-    options = []
+    category = made_category(tuple(hero) + tuple(board))
+
+    # Weak relative showdown value: e.g. 88 on Q-J-5-4-2.
+    # This is NOT an auto-fold: pot odds and equity still govern calls.
+    board_top = max(VALUES[c[0]] for c in board) if board else 0
+    underpair = (hero[0][0] == hero[1][0]
+                 and VALUES[hero[0][0]] < board_top
+                 and category <= 1)
+
+    # Against an actual raise, require more evidence of equity. A player's
+    # raise is not merely another call; the future price can be larger.
     if owed:
-        options.append(({"action": "fold"}, 0.0))
-        options.append(({"action": "call"}, call_ev))
-    else:
-        options.append(({"action": "check"}, conservative * pot * 0.18))
+        margin = 0.015 + 0.018 * street_index
+        if raises:
+            margin += 0.02
+        if n > 1:
+            margin += 0.02
+        call_ev = conservative * (pot + owed) - owed
+        if conservative <= pot_odds + margin or call_ev <= 0:
+            return {"action": "fold"}
 
-    # Probabilities of opponent folds are smooth (never asserted as facts).
-    fold_rates = [player_style(p["bot_id"])["fold"] for p in opponents]
-    # A call is not a guaranteed showdown. Estimate extra value conservatively.
-    for fraction in (0.42, 0.78):
+        # A re-raise is rarer than a value bet when checked to.
+        # It requires genuinely high showdown equity against ranges
+        # and a stack that can survive the bet.
+        if (category >= 2 and conservative > 0.91 + 0.01 * street_index
+                and owed < stack * 0.35 and my_bets < 2):
+            action = raise_to(state, 0.42)
+            if action and random.random() < 0.15:
+                return action
+        return {"action": "call"}
+
+    # With no money to call, checking always keeps our option to win the
+    # current pot. Do not treat check as an EV=0 action.
+    check_value = conservative * pot
+
+    # A calling opponent has a much stronger *continuing* range than their
+    # initial random/wide range. Reduce equity conditional on being called.
+    # Without this adjustment the naive raise EV greatly overvalues thin
+    # betting and creates the repeated-raise pattern seen in the screenshot.
+    continued = max(0.0, conservative
+                    - 0.10 * (1 - conservative)
+                    - 0.025 * min(resistance, 3)
+                    - 0.025 * street_index)
+
+    # New street = new decision. River underpairs are mostly check/fold
+    # bluff-catchers, not hands to bet three streets for value.
+    if underpair:
+        continued = max(0.0, continued - 0.08)
+    if n > 1:
+        continued = max(0.0, continued - 0.04 * (n - 1))
+
+    # Fold-on-bet estimates are uncertain: raw fold frequency is NOT the
+    # frequency of folding specifically when facing a bet. Cap it, and
+    # aggressively discount repeated calls as evidence of a sticky player.
+    folds = []
+    for p in opponents:
+        style = player_style(p["bot_id"])
+        f = style["fold"]
+        reliable = min(1.0, style["observations"] / 35)
+        f = 0.24 * (1 - reliable) + min(0.55, f) * reliable
+        f *= 0.80 ** min(4, resistance)
+        folds.append(max(0.07, min(0.55, f)))
+    all_fold = math.prod(folds) if folds else 0.0
+
+    # Do not keep firing after the table repeatedly calls our value bets.
+    # Small, infrequent semi-bluffs remain possible against actual folders.
+    value_threshold = (0.67 + 0.06 * street_index
+                       + 0.035 * min(3, resistance)
+                       + 0.05 * max(0, n - 1))
+    if underpair:
+        value_threshold = max(value_threshold, 0.90)
+    value_threshold = min(0.95, value_threshold)
+
+    candidates = [({"action": "check"}, check_value)]
+    for fraction in (0.34, 0.61):
         action = raise_to(state, fraction)
-        if action is None or any(action == a for a, _ in options):
+        if action is None or any(action == a for a, _ in candidates):
             continue
-        if action["action"] == "all_in":
-            amount_in = stack
-        else:
-            amount_in = action["amount"] - int(state.get("your_bet_this_street", 0))
-        extra = amount_in - owed
-        if extra <= 0:
+        investment = (stack if action["action"] == "all_in" else
+                      action["amount"] - int(state.get("your_bet_this_street", 0)))
+        if investment <= 0:
             continue
-        # Folds become more likely with bet size, but multiway all-fold is rare.
-        folds = [max(0.06, min(0.75, f + 0.10 * (fraction - 0.4))) for f in fold_rates]
-        all_fold = math.prod(folds)
-        future_calls = max(0.65, (1 - all_fold) * min(2, n))
-        # EV when called approximates multiway contest for more chips.
-        called_ev = conservative * (pot + amount_in + extra * future_calls) - amount_in
-        raise_ev = all_fold * pot + (1 - all_fold) * called_ev
-        # Avoid aggressive raises merely because of noisy Monte Carlo draws.
-        raise_ev -= min(pot * 0.035, 1.1 * stderr * pot)
-        options.append((action, raise_ev))
 
-    # Temperature is proportional to pot and selects among near-optimal EVs.
-    best_ev = max(v for _, v in options)
-    tolerance = max(3.0, 0.06 * pot)
-    chosen = [(a, v) for a, v in options if v >= best_ev - tolerance]
-    # Avoid random negative-EV calls/raises when folding is best.
-    if owed and best_ev <= 0.0:
-        return {"action": "fold"}
-    if owed and best_ev > tolerance:
-        chosen = [(a, v) for a, v in chosen if a["action"] != "fold"]
-    return mixed_choice(chosen, max(2.0, pot * 0.030))
+        # Approximate bet EV relative to checking:
+        # all-fold wins current pot; when called, risk our bet against
+        # opponent continuation range, including likely call contribution.
+        expected_callers = max(1.0, min(n, n * (1 - all_fold)))
+        win_called = continued * (pot + investment * (1 + expected_callers)) - investment
+        bet_ev = all_fold * pot + (1 - all_fold) * win_called
+
+        if conservative >= value_threshold:
+            # When value betting, avoid mechanical 100% frequency.
+            bet_ev -= (0.015 + 0.018 * min(my_bets, 3)) * pot
+        else:
+            # Only consider deliberate bluffs in favorable fold situations.
+            # Do not invent fold equity against a player who keeps calling.
+            if (n != 1 or my_bets >= 1 or resistance >= 1
+                    or all_fold < 0.39 or conservative > 0.60
+                    or street_index == 2):
+                continue
+            bet_ev -= 0.13 * pot
+        if bet_ev >= check_value - 0.015 * pot:
+            candidates.append((action, bet_ev))
+
+    if len(candidates) == 1:
+        return {"action": "check"}
+
+    # Softer weighted mix of only near-best actions; rate is capped for
+    # balance so strong hands can check and opponents cannot infer holdings.
+    best_ev = max(v for _, v in candidates)
+    tolerance = 0.04 * pot
+    pool = [(a, v) for a, v in candidates if v >= best_ev - tolerance]
+    pick = mixed_choice(pool, max(2.0, 0.023 * pot))
+    if pick["action"] != "check":
+        max_bet_frequency = (0.76 if conservative > 0.88 else
+                             0.52 if conservative >= value_threshold else 0.08)
+        max_bet_frequency *= 0.65 ** min(3, my_bets)
+        max_bet_frequency *= 0.78 ** min(3, resistance)
+        if random.random() > max_bet_frequency:
+            return {"action": "check"}
+    return pick
 
 
 def postflop(state):
-    """Range-based Monte Carlo equity, pot odds and randomized EV actions."""
-    return postflop_v4(state)
+    """Street-aware range equity, opponent resistance and mixed EV betting."""
+    return postflop_v5(state)
 
 
 def decide(state):
