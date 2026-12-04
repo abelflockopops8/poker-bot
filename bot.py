@@ -934,6 +934,61 @@ def calibrated_fold_chance(state, opponents, resistance):
     return math.prod(probabilities) if probabilities else 0.0
 
 
+def board_danger(board, hero):
+    """Visible flush/straight texture and whether hero blocks the flush."""
+    suits = Counter(c[1] for c in board)
+    max_suit = max(suits.values()) if suits else 0
+    dominant = next((s for s, n in suits.items() if n == max_suit), None)
+    hero_flush_blocker = dominant is not None and any(c[1] == dominant for c in hero)
+    ranks = {VALUES[c[0]] for c in board}
+    if 14 in ranks:
+        ranks.add(1)
+    straight_texture = max((sum(x in ranks for x in range(lo, lo + 5))
+                            for lo in range(1, 11)), default=0)
+    return {
+        "four_flush": max_suit >= 4 and not hero_flush_blocker,
+        "three_flush": max_suit >= 3 and not hero_flush_blocker,
+        "four_straight": straight_texture >= 4,
+    }
+
+
+def thin_value_profile(state, report, equity, resistance):
+    """Conservative value-bet candidate when checked to.
+
+    This supplements (not replaces) the normal equity and EV model.
+    Board-only pairs and obvious made flushes against our non-flush
+    must not be treated as thin value. No thin value into multiway pots.
+    """
+    hero, board = state["your_cards"], state["community_cards"]
+    danger = board_danger(board, hero)
+    active = [p for p in state.get("players", [])
+              if p["seat"] != state["seat_to_act"] and not p.get("is_folded")]
+    if len(active) != 1 or report["category"] < 1:
+        return 0.0
+    if danger["four_flush"] or danger["four_straight"]:
+        return 0.0
+    if resistance >= 2:
+        return 0.0
+    pct = report["percentile"]
+    # Strong but not nutty hands deserve more value bets when checked to.
+    if pct >= 0.96 and equity >= 0.79:
+        chance = 0.75
+    elif pct >= 0.87 and equity >= 0.70:
+        chance = 0.55
+    elif pct >= 0.77 and equity >= 0.63:
+        chance = 0.33
+    elif pct >= 0.68 and equity >= 0.58 and report["category"] >= 2:
+        chance = 0.18
+    else:
+        return 0.0
+    if danger["three_flush"]:
+        chance *= 0.35
+    if report["category"] == 1:
+        chance *= 0.55
+    chance *= 0.78 ** min(3, resistance)
+    return chance
+
+
 def postflop_v6(state):
     equity, trials, error = showdown_equity(state)
     report = hand_evaluation(state)  # recomputed on each flop/turn/river
@@ -1011,6 +1066,7 @@ def postflop_v6(state):
     only_board_pair = board_pair and not hero_board_hit and hero[0][0] != hero[1][0]
     weak = underpair or only_board_pair or (percentile < 0.72 and not real_draw)
     price_and_equity = conservative * pot
+    thin_value_rate = thin_value_profile(state, report, conservative, resistance)
 
     # Postflop grades are recomputed from actual card rankings on this board.
     if report["nuts"] or (percentile >= 0.975 and conservative > 0.88):
@@ -1027,6 +1083,9 @@ def postflop_v6(state):
         value_rate = 0.0
     if highcard:
         value_rate = 0.0
+    # Add selective thin-value opportunities rather than forcing every
+    # non-nut made hand to check. Never override a dangerous four-flush.
+    value_rate = max(value_rate, thin_value_rate)
 
     # Very low-equity hands do not magically become profitable just because
     # the pot is large. Restrict bluffing to actual draws with visible outs.
@@ -1082,6 +1141,16 @@ def postflop_v6(state):
     best = max(v for _, v in options)
     tolerance = 0.07 * pot if semi_bluff else 0.025 * pot
     if best < price_and_equity - tolerance:
+        # The simple showdown EV baseline can overestimate checking:
+        # a worse made hand may call a half-pot value bet. Permit a
+        # SMALL, rare thin-value bet only on a safe board, with strong
+        # evidence from both percentile and range equity.
+        if (thin_value_rate > 0 and not weak and not highcard
+                and conservative >= 0.68 and percentile >= 0.80
+                and random.random() < min(0.35, thin_value_rate * 0.45)):
+            action = pot_bet(state, 0.50)
+            if action:
+                return action
         return {"action": "check"}
     return mixed_choice(options, max(2.0, 0.025 * pot))
 
