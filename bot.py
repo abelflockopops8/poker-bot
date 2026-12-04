@@ -823,7 +823,8 @@ def real_draw_outs(hero, board):
     Excludes board-only four-flush/four-straight situations. It intentionally
     omits speculative backdoor draws and does not overcount overlapping outs.
     """
-    if len(board) >= 5:
+    if len(board) >= 5 or made_category(tuple(hero) + tuple(board)) >= 4:
+        # A made straight/flush/full house is not an unmade semi-bluff draw.
         return 0, 0.0
     all_cards = hero + board
     blocked = set(all_cards)
@@ -952,212 +953,264 @@ def board_danger(board, hero):
     }
 
 
-def thin_value_profile(state, report, equity, resistance):
-    """Conservative value-bet candidate when checked to.
+def bounded(x, low=0.0, high=1.0):
+    """Clamp probability/score with explicit bounds."""
+    return max(low, min(high, float(x)))
 
-    This supplements (not replaces) the normal equity and EV model.
-    Board-only pairs and obvious made flushes against our non-flush
-    must not be treated as thin value. No thin value into multiway pots.
+
+def smooth_probability(value, midpoint, width):
+    """A continuous response curve instead of a step threshold.
+
+    width controls how gradually frequency changes around midpoint. These
+    scales are tunable strategy parameters, not GTO equilibrium frequencies.
+    """
+    z = bounded((value - midpoint) / max(0.0001, width), -25, 25)
+    return 1.0 / (1.0 + math.exp(-z))
+
+
+def board_risk(report, board, hero):
+    """Penalty for a wet board, softened when holding the current nuts."""
+    texture = board_danger(board, hero)
+    risk = (0.25 * texture["three_flush"] +
+            0.43 * texture["four_flush"] +
+            0.24 * texture["four_straight"])
+    if report["nuts"]:
+        risk *= 0.30
+    return bounded(risk)
+
+
+def thin_value_profile(state, report, equity, resistance):
+    """Smooth heads-up thin value score, informed by range equity and texture.
+
+    As before, betting an apparent two pair without any heart on a
+    four-heart board is NOT an automatic thin-value opportunity.
     """
     hero, board = state["your_cards"], state["community_cards"]
-    danger = board_danger(board, hero)
+    texture = board_danger(board, hero)
     active = [p for p in state.get("players", [])
               if p["seat"] != state["seat_to_act"] and not p.get("is_folded")]
     if len(active) != 1 or report["category"] < 1:
         return 0.0
-    if danger["four_flush"] or danger["four_straight"]:
-        return 0.0
-    if resistance >= 2:
+    if texture["four_flush"] or texture["four_straight"]:
         return 0.0
     pct = report["percentile"]
-    # Strong but not nutty hands deserve more value bets when checked to.
-    if pct >= 0.96 and equity >= 0.79:
-        chance = 0.75
-    elif pct >= 0.87 and equity >= 0.70:
-        chance = 0.55
-    elif pct >= 0.77 and equity >= 0.63:
-        chance = 0.33
-    elif pct >= 0.68 and equity >= 0.58 and report["category"] >= 2:
-        chance = 0.18
-    else:
-        return 0.0
-    if danger["three_flush"]:
-        chance *= 0.35
+    combined = 0.53 * pct + 0.47 * equity
+    chance = (0.72 * smooth_probability(combined, 0.70, 0.074)
+              * smooth_probability(equity, 0.57, 0.07))
     if report["category"] == 1:
-        chance *= 0.55
-    chance *= 0.78 ** min(3, resistance)
-    return chance
+        chance *= 0.48
+    if texture["three_flush"]:
+        chance *= 0.50
+    chance *= math.exp(-0.33 * resistance)
+    return bounded(chance, 0.0, 0.76)
 
 
-def postflop_v6(state):
+def postflop_context(state):
+    """One shared state for all postflop choices.
+
+    Board percentile, Monte Carlo equity, draw outs, opponent adaptation,
+    sampling uncertainty, stack pressure and board texture are computed
+    once and passed to the betting, bluffing and check-raise policies.
+    """
     equity, trials, error = showdown_equity(state)
-    report = hand_evaluation(state)  # recomputed on each flop/turn/river
+    report = hand_evaluation(state)
     hero = state["your_cards"]
     board = state["community_cards"]
-    street = stage_postflop(state)
-    cost = min(int(state.get("your_stack", 0)),
-               max(0, int(state.get("amount_owed", 0))))
-    stack = int(state.get("your_stack", 0))
-    pot = max(1, int(state.get("pot", 0)))
     opponents = [p for p in state.get("players", [])
-                 if p.get("seat") != state.get("seat_to_act") and not p.get("is_folded")]
-    n = len(opponents)
+                 if p.get("seat") != state.get("seat_to_act") and
+                 not p.get("is_folded")]
+    pot = max(1, int(state.get("pot", 0)))
+    stack = int(state.get("your_stack", 0))
+    cost = min(stack, max(0, int(state.get("amount_owed", 0))))
     calls, raises, my_bets = current_hand_resistance(state)
     resistance = max(0, calls - 1) + max(0, raises - 1)
-    board_top = max(VALUES[x[0]] for x in board)
+    stage = stage_postflop(state)
+    risk = board_risk(report, board, hero)
+    conservative = bounded(equity - (0.55 + 0.2 * stage / 2) * error
+                           - 0.009 * max(0, len(opponents) - 1))
+    top = max(VALUES[x[0]] for x in board)
     underpair = (hero[0][0] == hero[1][0]
-                 and VALUES[hero[0][0]] < board_top and report["category"] <= 1)
-    hero_board_hit = any(c[0] == b[0] for c in hero for b in board)
-    real_draw = report["draw_outs"] >= 4 and street < 2
-    conservative = max(0.0, equity - min(0.065, 0.75 * error)
-                       - 0.01 * max(0, n - 1)
-                       - 0.012 * street)
-    fold_chance = calibrated_fold_chance(state, opponents, resistance)
-
-    if cost:
-        required = cost / (pot + cost)
-        # Re-evaluate the relative rank and price whenever a player bets.
-        margin = 0.014 + 0.012 * street + (0.012 if raises else 0)
-        if conservative <= required + margin:
-            return {"action": "fold"}
-
-        # A check-raise is only possible if we ACTUALLY checked earlier on
-        # this street. Never carry a remembered check from flop to turn.
-        checked = (state.get("hand_id"), state.get("street")) in CHECKED_STREETS
-        small_bet = cost <= 0.36 * pot and cost <= 0.19 * max(1, stack)
-        can_reraise = checked and small_bet and my_bets < 2 and n == 1
-        if can_reraise:
-            # The postflop grade, NOT the preflop tier, drives the trap.
-            percentile = report["percentile"]
-            if ((report["nuts"] or percentile >= 0.975)
-                    and conservative >= 0.83):
-                frequency = 0.39
-            elif (percentile >= 0.90 and conservative >= 0.76
-                  and report["category"] >= 2):
-                frequency = 0.22
-            elif (percentile >= 0.78 and conservative >= 0.67
-                  and hero_board_hit):
-                frequency = 0.095
-            elif (real_draw and report["draw_outs"] >= 8
-                  and conservative >= required + 0.16
-                  and fold_chance >= 0.27):
-                frequency = 0.075
-            else:
-                frequency = 0.0
-            frequency *= 0.70 ** min(3, resistance)
-            # If the bettor is likely to continue, avoid thin raise-bluffs.
-            if frequency > 0 and random.random() < frequency:
-                action = pot_reraise(state)
-                if action:
-                    return action
-        return {"action": "call"}
-
-    # With a free check, don't mistake positive showdown equity for a
-    # positive BET EV. The check is our baseline.
-    if n == 0 or stack <= 0:
-        return {"action": "check"}
-
-    percentile = report["percentile"]
-    grade = report["grade"]
-    highcard = report["category"] == 0
-    # A shared board pair or a low pocket pair is NOT value to fire 3 streets.
+                 and VALUES[hero[0][0]] < top
+                 and report["category"] <= 1)
     board_pair = any(board[i][0] == board[j][0]
-                     for i in range(len(board)) for j in range(i + 1, len(board)))
-    only_board_pair = board_pair and not hero_board_hit and hero[0][0] != hero[1][0]
-    weak = underpair or only_board_pair or (percentile < 0.72 and not real_draw)
-    price_and_equity = conservative * pot
-    thin_value_rate = thin_value_profile(state, report, conservative, resistance)
+                     for i in range(len(board))
+                     for j in range(i + 1, len(board)))
+    touching_board = any(a[0] == b[0] for a in hero for b in board)
+    board_only_pair = board_pair and not touching_board and hero[0][0] != hero[1][0]
+    return {
+        "equity": equity, "conservative": conservative, "error": error,
+        "trials": trials, "report": report, "pot": pot, "stack": stack,
+        "cost": cost, "stage": stage, "risk": risk, "opponents": opponents,
+        "resistance": resistance, "raises": raises, "my_bets": my_bets,
+        "fold_probability": calibrated_fold_chance(state, opponents, resistance),
+        "underpair": underpair, "board_only_pair": board_only_pair,
+        "touching_board": touching_board, "spr": stack / pot,
+    }
 
-    # Postflop grades are recomputed from actual card rankings on this board.
-    if report["nuts"] or (percentile >= 0.975 and conservative > 0.88):
-        value_rate = 0.72
-    elif percentile >= 0.90 and conservative >= 0.79:
-        value_rate = 0.48
-    elif percentile >= 0.78 and conservative >= 0.70:
-        value_rate = 0.22
-    else:
-        value_rate = 0.0
-    if report["category"] == 1:
-        value_rate *= 0.40
-    if weak:
-        value_rate = 0.0
-    if highcard:
-        value_rate = 0.0
-    # Add selective thin-value opportunities rather than forcing every
-    # non-nut made hand to check. Never override a dangerous four-flush.
-    value_rate = max(value_rate, thin_value_rate)
 
-    # Very low-equity hands do not magically become profitable just because
-    # the pot is large. Restrict bluffing to actual draws with visible outs.
-    semi_bluff = (real_draw and n == 1 and not underpair
-                  and 0.19 <= conservative <= 0.71 and my_bets < 2)
-    if semi_bluff:
-        bluff_rate = (0.09 + 0.12 * report["draw_probability"]
-                      + 0.15 * max(0.0, fold_chance - 0.24))
-        bluff_rate = min(0.27, bluff_rate)
-        bluff_rate *= 0.68 ** min(3, resistance)
-    else:
-        bluff_rate = 0.0
+def value_bet_probability(state, ctx):
+    """Smooth value frequency from current equity and relative board rank."""
+    r, eq = ctx["report"], ctx["conservative"]
+    if r["category"] == 0 or ctx["underpair"] or ctx["board_only_pair"]:
+        return 0.0
+    pct = r["percentile"]
+    confidence = 0.58 * eq + 0.42 * pct
+    confidence -= (0.05 * ctx["risk"] +
+                   0.028 * min(3, ctx["resistance"]))
+    p = (0.81 * smooth_probability(confidence, 0.69, 0.065)
+         * smooth_probability(eq, 0.55, 0.075))
+    p = max(p, thin_value_profile(state, r, eq, ctx["resistance"]))
+    if r["category"] == 1:
+        p *= 0.57
+    p *= (1 - 0.28 * ctx["risk"])
+    p *= math.exp(-0.27 * min(4, ctx["my_bets"]))
+    p *= math.exp(-0.21 * min(4, ctx["resistance"]))
+    p *= bounded(1 + 1.2 * r["improvement"], 0.75, 1.20)
+    # Smaller stack-to-pot ratios reduce room for thin bets.
+    p *= 0.65 + 0.35 * smooth_probability(ctx["spr"], 2.5, 1.0)
+    return bounded(p, 0.0, 0.80)
 
-    # When a new card helps our relative standing, allow a little more
-    # value betting; if it makes the board more dangerous, do the opposite.
-    trend = report["improvement"]
-    value_rate *= 1.12 if trend > 0.10 else (0.83 if trend < -0.10 else 1.0)
-    value_rate *= 0.70 ** min(3, my_bets)
-    value_rate *= 0.73 ** min(3, resistance)
-    if street == 2:
-        bluff_rate = 0.0  # missed-draw river bluffs require separate evidence
-    rate = min(0.76, max(value_rate, bluff_rate))
-    if rate <= 0 or random.random() >= rate:
-        return {"action": "check"}
 
-    # 50% and 67% pot with small randomized variations. Evaluate a bet
-    # AGAINST THE RANGE THAT CONTINUES, not against all hands dealt.
-    continued = max(0.0, conservative - 0.085 * (1 - conservative)
-                    - 0.03 * min(3, resistance)
-                    - 0.015 * street)
-    continued = min(continued, percentile + 0.08)
-    if weak:
-        continued = max(0.0, continued - 0.06)
-    options = []
-    for fraction in (0.50, 2.0 / 3.0):
+def semi_bluff_probability(ctx):
+    """Only real draws: blend draw completion, fold equity and equity."""
+    r = ctx["report"]
+    if (ctx["stage"] == 2 or len(ctx["opponents"]) != 1
+            or ctx["underpair"] or ctx["my_bets"] >= 2
+            or r["draw_outs"] < 4):
+        return 0.0
+    eq = ctx["conservative"]
+    p = (0.10 + 0.20 * r["draw_probability"])
+    p *= smooth_probability(ctx["fold_probability"], 0.21, 0.075)
+    p *= smooth_probability(eq, 0.22, 0.08)
+    p *= 1 - smooth_probability(eq, 0.76, 0.07)
+    p *= math.exp(-0.45 * ctx["resistance"] - 0.35 * ctx["my_bets"])
+    p *= 1 - 0.25 * ctx["risk"]
+    return bounded(p, 0.0, 0.24)
+
+
+def check_raise_probability(state, ctx):
+    """Blend current-board value and high-equity semi-bluff components.
+
+    Requires a real check by us earlier on THIS street; a check on a prior
+    street must never trigger the raise.
+    """
+    key = (state.get("hand_id"), state.get("street"))
+    if (key not in CHECKED_STREETS or len(ctx["opponents"]) != 1
+            or ctx["cost"] <= 0 or ctx["my_bets"] >= 2):
+        return 0.0
+    eq, r = ctx["conservative"], ctx["report"]
+    required = ctx["cost"] / (ctx["pot"] + ctx["cost"])
+    ratio = ctx["cost"] / ctx["pot"]
+    small_bet_factor = smooth_probability(0.50 - ratio, 0.0, 0.07)
+    if small_bet_factor < 0.05:
+        return 0.0
+    value_p = (0.45 * smooth_probability(eq, 0.79, 0.055) *
+               smooth_probability(r["percentile"], 0.89, 0.065))
+    if r["category"] == 0 or ctx["underpair"]:
+        value_p = 0.0
+    draw_p = 0.0
+    if r["draw_outs"] >= 7 and ctx["stage"] < 2:
+        draw_p = (0.12 * smooth_probability(r["draw_probability"], 0.28, 0.07)
+                  * smooth_probability(eq - required, 0.12, 0.07)
+                  * smooth_probability(ctx["fold_probability"], 0.22, 0.07))
+    p = max(value_p, draw_p) * small_bet_factor
+    p *= math.exp(-0.33 * ctx["resistance"])
+    p *= (1 - 0.4 * ctx["risk"])
+    return bounded(p, 0.0, 0.44)
+
+
+def called_equity(ctx):
+    """Apply a modest range-strength correction conditional on a call."""
+    eq = ctx["conservative"]
+    pct = ctx["report"]["percentile"]
+    estimate = min(eq, 0.70 * eq + 0.30 * pct)
+    estimate -= (0.07 + 0.08 * ctx["risk"]) * (1 - eq)
+    estimate -= 0.02 * min(3, ctx["resistance"])
+    return bounded(estimate)
+
+
+def compare_bet_sizes(state, ctx, semi_bluff):
+    """Evaluate half- and two-thirds-pot bets relative to checking.
+
+    This is still a heuristic one-street chip-EV model, not an equilibrium
+    solver or a true estimate of value on all future betting streets.
+    """
+    eq, pot = ctx["conservative"], ctx["pot"]
+    # Flop/turn checks carry future action risk; a river check has no more
+    # betting streets, so its showdown value has no future discount.
+    check_value = eq * pot * (0.82 + 0.09 * ctx["stage"])
+    called = called_equity(ctx)
+    candidates = []
+    for fraction in (0.50, 2 / 3):
         action = pot_bet(state, fraction)
         if action is None:
             continue
         stake = action["amount"] - int(state.get("your_bet_this_street", 0))
-        expected_calls = max(1, min(n, n * (1 - fold_chance)))
-        # EV(when called) estimates net value, not solved game-theory EV.
-        called_ev = continued * (pot + stake * (1 + expected_calls)) - stake
-        bet_ev = fold_chance * pot + (1 - fold_chance) * called_ev
-        if semi_bluff:
-            bet_ev -= 0.04 * pot
-        else:
-            bet_ev -= (0.012 + 0.02 * min(3, my_bets)) * pot
-        options.append((action, bet_ev))
+        # Larger bets encourage slightly more folds; don't assume all
+        # multiway opponents respond identically.
+        fold = bounded(ctx["fold_probability"] *
+                       (1 + 0.15 * (fraction - 0.50) / (1 / 6)), 0.02, 0.60)
+        number_calls = max(1.0, min(len(ctx["opponents"]),
+                                    len(ctx["opponents"]) * (1 - fold)))
+        ev_called = called * (pot + (1 + number_calls) * stake) - stake
+        ev_bet = fold * pot + (1 - fold) * ev_called
+        ev_bet -= (0.035 if semi_bluff else 0.010 +
+                   0.018 * min(3, ctx["my_bets"])) * pot
+        candidates.append((action, ev_bet))
+    return check_value, candidates
+
+
+def postflop_v8(state):
+    ctx = postflop_context(state)
+    cost = ctx["cost"]
+    if cost:
+        required = cost / (ctx["pot"] + cost)
+        # Risk reserve changes smoothly with Monte Carlo uncertainty,
+        # opponent pressure and remaining betting streets.
+        margin = (0.010 + 0.65 * ctx["error"] +
+                  0.012 * ctx["stage"] / 2 +
+                  0.006 * min(3, ctx["resistance"]))
+        if ctx["conservative"] <= required + margin:
+            return {"action": "fold"}
+        p_raise = check_raise_probability(state, ctx)
+        if random.random() < p_raise:
+            action = pot_reraise(state, 2.5)
+            if action is not None:
+                return action
+        return {"action": "call"}
+
+    if not ctx["opponents"] or ctx["stack"] <= 0:
+        return {"action": "check"}
+
+    p_value = value_bet_probability(state, ctx)
+    p_bluff = semi_bluff_probability(ctx)
+    rate = max(p_value, p_bluff)
+    if rate <= 0:
+        return {"action": "check"}
+    check_value, options = compare_bet_sizes(state, ctx, p_bluff > p_value)
     if not options:
         return {"action": "check"}
-    # A small tactical margin allows mixed bets when the simplified check
-    # EV is slightly higher; don't allow large negative-EV bluffs.
     best = max(v for _, v in options)
-    tolerance = 0.07 * pot if semi_bluff else 0.025 * pot
-    if best < price_and_equity - tolerance:
-        # The simple showdown EV baseline can overestimate checking:
-        # a worse made hand may call a half-pot value bet. Permit a
-        # SMALL, rare thin-value bet only on a safe board, with strong
-        # evidence from both percentile and range equity.
-        if (thin_value_rate > 0 and not weak and not highcard
-                and conservative >= 0.68 and percentile >= 0.80
-                and random.random() < min(0.35, thin_value_rate * 0.45)):
-            action = pot_bet(state, 0.50)
-            if action:
-                return action
+    # Smooth EV gate: choosing a bet becomes less likely as its estimated
+    # value falls below checking. Avoid numerical discontinuities.
+    difference = (best - check_value) / ctx["pot"]
+    if difference < -0.18:
         return {"action": "check"}
-    return mixed_choice(options, max(2.0, 0.025 * pot))
+    ev_gate = smooth_probability(difference, -0.015, 0.085)
+    action_frequency = rate * ev_gate
+    if random.random() > action_frequency:
+        return {"action": "check"}
+    return mixed_choice(options, max(2.0, 0.038 * ctx["pot"]))
+
+
+def postflop_v6(state):
+    """Backwards-compatible entry point for older test harnesses."""
+    return postflop_v8(state)
 
 
 def postflop(state):
-    """Dynamic board-relative equity, real draws, mixed bets and check-raises."""
-    return postflop_v6(state)
+    """Shared equity/context and smoothly mixed value, bluff, and raise actions."""
+    return postflop_v8(state)
 
 
 def decide(state):
