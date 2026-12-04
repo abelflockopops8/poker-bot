@@ -1,4 +1,4 @@
-"""Smoke/regression tests for Abel Fullhouse Pokerbot v6.
+"""Smoke/regression tests for Abel Fullhouse Pokerbot v8.
 
 Run locally in the FullHouse environment:
     python3 tests/test_bot.py
@@ -34,7 +34,7 @@ def state(hero, board, *, pot=600, owed=0, current_bet=0, minimum=100):
     }
 
 
-class V6Tests(unittest.TestCase):
+class V8Tests(unittest.TestCase):
     def test_preflop_169_class_partition(self):
         for p in bot.RANGES:
             tiers = bot.RANGES[p]
@@ -97,6 +97,40 @@ class V6Tests(unittest.TestCase):
         report = {"category": 2, "percentile": 0.91}
         self.assertGreater(bot.thin_value_profile(clean, report, 0.79, 0), 0)
         self.assertEqual(bot.thin_value_profile(dangerous, report, 0.79, 0), 0)
+
+    def test_smooth_probability_continuity(self):
+        # Crossing the center never causes a sudden 20-point jump.
+        left = bot.smooth_probability(0.699, 0.70, 0.08)
+        middle = bot.smooth_probability(0.700, 0.70, 0.08)
+        right = bot.smooth_probability(0.701, 0.70, 0.08)
+        self.assertTrue(left < middle < right)
+        self.assertLess(right - left, 0.01)
+
+    def test_thin_value_is_smooth(self):
+        s = state(["Kc", "Qd"], ["Qh", "Th", "As", "9c", "9d"])
+        a = bot.thin_value_profile(s, {"category": 2, "percentile": 0.799}, 0.70, 0)
+        b = bot.thin_value_profile(s, {"category": 2, "percentile": 0.801}, 0.70, 0)
+        self.assertTrue(0 < a < b)
+        self.assertLess(b - a, 0.02)
+
+    def test_bluff_rate_responds_to_fold_estimates(self):
+        def context(fold):
+            return {
+                "report": {"draw_outs": 9, "draw_probability": 0.36},
+                "stage": 0, "opponents": [{"bot_id": "Opponent"}],
+                "underpair": False, "my_bets": 0,
+                "conservative": 0.43, "fold_probability": fold,
+                "resistance": 0, "risk": 0.18,
+            }
+        self.assertGreater(bot.semi_bluff_probability(context(0.38)),
+                           bot.semi_bluff_probability(context(0.16)))
+        self.assertEqual(bot.semi_bluff_probability({
+            **context(0.38), "stage": 2}), 0.0)
+
+    def test_made_straight_is_not_a_semi_bluff_draw(self):
+        outs, probability = bot.real_draw_outs(
+            ["9s", "8h"], ["7d", "6c", "5s"])
+        self.assertEqual((outs, probability), (0, 0.0))
 
     def test_free_weak_hand_checks(self):
         s = state(["8s", "9h"], ["2h", "4c", "Ks", "Ah", "Ad"])
