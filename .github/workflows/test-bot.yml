@@ -1,8 +1,8 @@
-name: Validate Abel v6
+name: Validate Abel v8
 
 on:
   push:
-    branches: [abel-dynamic-postflop-v6, abel-thin-value-v7]
+    branches: [abel-interconnected-decisions-v8]
   workflow_dispatch:
 
 jobs:
@@ -22,11 +22,27 @@ jobs:
         run: python -m py_compile bot.py tests/test_bot.py
       - name: Run strategy regression tests
         run: python tests/test_bot.py
-      - name: FullHouse end-to-end match (v6 vs v5)
+      - name: FullHouse match suite (v8 vs v7, both seats, multiple seeds)
         run: |
           git clone --depth 1 https://github.com/mbatv/fullhouse-engine.git /tmp/fullhouse-engine
-          mkdir -p /tmp/fullhouse-engine/bots/abel-v6 /tmp/fullhouse-engine/bots/abel-v5
-          cp bot.py /tmp/fullhouse-engine/bots/abel-v6/bot.py
-          curl -fL https://raw.githubusercontent.com/abelflockopops8/poker-bot/abel-adaptive-streets-v5/bot.py -o /tmp/fullhouse-engine/bots/abel-v5/bot.py
+          mkdir -p /tmp/fullhouse-engine/bots/abel-v8 /tmp/fullhouse-engine/bots/abel-v7
+          cp bot.py /tmp/fullhouse-engine/bots/abel-v8/bot.py
+          curl -fL https://raw.githubusercontent.com/abelflockopops8/poker-bot/abel-thin-value-v7/bot.py -o /tmp/fullhouse-engine/bots/abel-v7/bot.py
           cd /tmp/fullhouse-engine
-          python sandbox/match.py bots/abel-v6/bot.py bots/abel-v5/bot.py --hands 100 --seed 42
+          python - <<'PY'
+          from sandbox.match import run_match
+          scores = []
+          for seed in (42, 1337, 2026):
+              for first in ("v8", "v7"):
+                  order = (first, "v7" if first == "v8" else "v8")
+                  paths = {name: "bots/abel-" + name + "/bot.py" for name in order}
+                  result = run_match("comparison_" + str(seed) + "_" + first, paths,
+                                     n_hands=200, seed=seed)
+                  errors = result["bot_errors"].get("v8", [])
+                  assert not errors, "v8 runtime/timeout errors: " + repr(errors[:5])
+                  assert result["n_hands"] > 0
+                  scores.append(result["chip_delta"]["v8"])
+                  print("Seed", seed, "first", first, "hands", result["n_hands"],
+                        "v8 delta", result["chip_delta"]["v8"], "errors", len(errors))
+          print("V8 aggregate delta (six matched matchups):", sum(scores))
+          PY
