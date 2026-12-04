@@ -113,6 +113,12 @@ class V8Tests(unittest.TestCase):
         self.assertTrue(0 < a < b)
         self.assertLess(b - a, 0.02)
 
+    def test_all_in_player_cannot_fold(self):
+        s = state(["As", "Ks"], ["2h", "7c", "Qd"])
+        villain = dict(s["players"][1])
+        villain["is_all_in"] = True
+        self.assertEqual(bot.calibrated_fold_chance(s, [villain], 0), 0.0)
+
     def test_bluff_rate_responds_to_fold_estimates(self):
         def context(fold):
             return {
