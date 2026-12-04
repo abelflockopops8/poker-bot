@@ -5,10 +5,15 @@ GTO-inspired heuristics, NOT exact equilibrium solver frequencies.
 No external calls or file access during play.
 """
 import random
+import time
+import math
+import eval7
+from bisect import bisect_left
+from itertools import accumulate
 from collections import Counter
 from itertools import combinations
 
-BOT_NAME = "The Shark 2.0"
+BOT_NAME = "Abel Fullhouse Pokerbot"
 RANKS = "23456789TJQKA"
 VALUES = {r: i + 2 for i, r in enumerate(RANKS)}
 
@@ -349,38 +354,370 @@ def made_hand(cards):
     return max(rank_five(c) for c in combinations(cards, 5))[0]
 
 
-def postflop(state):
-    """Conservative placeholder; needs equity estimation before competition."""
-    cards = state.get("your_cards", []) + state.get("community_cards", [])
-    if len(cards) < 5:
-        return {"action": "check"} if state.get("can_check") else {"action": "fold"}
-    made = made_hand(cards)
-    owed = int(state.get("amount_owed", 0))
-    pot = max(1, int(state.get("pot", 0)))
-    bb = big_blind(state)
+
+# ---------------------------------------------------------------------------
+# Postflop v4: broad opponent ranges, measured equity and mixed betting.
+# The ORIGINAL preflop() above is deliberately left unchanged.
+# No disk access, web requests or imported heavyweight ML libraries.
+# ---------------------------------------------------------------------------
+SUITS = "shdc"
+DECK = tuple(r + suit for r in RANKS for suit in SUITS)
+CARD = {code: eval7.Card(code) for code in DECK}
+HOLES = tuple((DECK[i], DECK[j], hand_code((DECK[i], DECK[j])))
+              for i in range(52) for j in range(i + 1, 52))
+PLAYER_STATS = {}
+ACTIVE_IDS = set()
+HISTORY_TAIL = []
+HISTORY_HANDS = set()
+MATCH_KEY = None
+EQUITY_BUDGET_SECONDS = 0.80    # Leave room for evaluation, IPC and the engine's 2s limit.
+MAX_MONTE_CARLO = 550
+
+
+def new_player_stats():
+    return {"hands": 0, "vpip": 0, "pfr": 0, "raises": 0,
+            "calls": 0, "folds": 0, "checks": 0, "actions": 0}
+
+
+def learn_table(state):
+    """Match-level learning from public match_action_log, never hidden cards.
+
+    The engine provides a rolling window of 200 actions; overlap it with the
+    previous snapshot to avoid recounting actions. Newly seated bot_ids get
+    an empty profile; departed players are dropped.
+    """
+    global PLAYER_STATS, ACTIVE_IDS, HISTORY_TAIL, HISTORY_HANDS, MATCH_KEY
+    hand_id = str(state.get("hand_id", ""))
+    key = hand_id.rsplit("_h", 1)[0] if "_h" in hand_id else hand_id
+    if key != MATCH_KEY:
+        PLAYER_STATS, ACTIVE_IDS, HISTORY_TAIL, HISTORY_HANDS = {}, set(), [], set()
+        MATCH_KEY = key
+    table = {p["bot_id"] for p in state.get("players", []) if p.get("bot_id") is not None}
+    if table != ACTIVE_IDS:
+        PLAYER_STATS = {k: PLAYER_STATS.get(k, new_player_stats()) for k in table}
+        HISTORY_HANDS = {k for k in HISTORY_HANDS if k[1] in table and k[1] in ACTIVE_IDS}
+        ACTIVE_IDS = table
+
+    entries = state.get("match_action_log") or []
+    overlap = 0
+    for n in range(min(len(entries), len(HISTORY_TAIL)), 0, -1):
+        if HISTORY_TAIL[-n:] == entries[:n]:
+            overlap = n
+            break
+    new_entries = entries[overlap:]
+    HISTORY_TAIL = list(entries)
+    for entry in new_entries:
+        bot_id, move = entry.get("bot_id"), entry.get("action")
+        if bot_id not in table or move not in ("raise", "all_in", "call", "fold", "check"):
+            continue
+        st = PLAYER_STATS[bot_id]
+        st["actions"] += 1
+        st[{"raise": "raises", "all_in": "raises", "call": "calls",
+            "fold": "folds", "check": "checks"}[move]] += 1
+        # The first decision per hand is a preflop decision in the normal
+        # match runner. This can be partial if the rolling log was truncated.
+        hand_key = (entry.get("hand_num"), bot_id)
+        if hand_key not in HISTORY_HANDS:
+            HISTORY_HANDS.add(hand_key)
+            st["hands"] += 1
+            if move in ("raise", "all_in", "call"):
+                st["vpip"] += 1
+            if move in ("raise", "all_in"):
+                st["pfr"] += 1
+
+
+def player_style(bot_id):
+    """Prior-shrunk estimates prevent extreme reads from small samples."""
+    st = PLAYER_STATS.get(bot_id, new_player_stats())
+    n, actions = st["hands"], st["actions"]
+    return {
+        "looseness": (st["vpip"] + 9) / (n + 20),      # prior ~45%
+        "pfr": (st["pfr"] + 4) / (n + 20),
+        "aggression": (st["raises"] + 3) / (actions + 10),
+        "fold": (st["folds"] + 3) / (actions + 10),
+        "observations": n,
+    }
+
+
+def current_actions(state, seat):
+    return [e for e in state.get("action_log", [])
+            if e.get("seat") == seat
+            and e.get("action") in ("raise", "all_in", "call", "check", "fold")]
+
+
+def hand_prior(code):
+    """Wide preflop prior for opponent holdings (not our own tight ranges)."""
+    if len(code) == 2:  # pocket pair
+        return 2.2 + 0.12 * (VALUES[code[0]] - 2)
+    high, low = VALUES[code[0]], VALUES[code[1]]
+    value = 0.80 + 0.07 * (high - 8) + 0.035 * (low - 6)
+    if code.endswith("s"):
+        value += 0.30
+    if high - low == 1:
+        value += 0.27
+    if high == 14:
+        value += 0.25
+    return max(0.30, value)
+
+
+def made_category(cards):
+    name = eval7.handtype(eval7.evaluate([CARD[c] for c in cards])).lower()
+    if "straight flush" in name:
+        return 8
+    if "quads" in name or "four" in name:
+        return 7
+    if "full house" in name:
+        return 6
+    if name == "flush":
+        return 5
+    if name == "straight":
+        return 4
+    if "three" in name or "trip" in name:
+        return 3
+    if "two pair" in name:
+        return 2
+    if "pair" in name:
+        return 1
+    return 0
+
+
+def draw_potential(cards, board_len):
+    if board_len >= 5:
+        return 0
     suits = Counter(c[1] for c in cards)
-    flush_draw = max(suits.values()) == 4 and len(cards) < 7
+    ranks = {VALUES[c[0]] for c in cards}
+    if 14 in ranks:
+        ranks.add(1)
+    flush = max(suits.values()) >= 4
+    straight = any(sum(v in ranks for v in range(start, start + 5)) >= 4
+                   for start in range(1, 11))
+    return int(flush) + int(straight)
+
+
+def weighted_range(state, player, blocked):
+    """Weighted candidate hole cards. No legal combination is excluded."""
+    style = player_style(player["bot_id"])
+    acts = current_actions(state, player["seat"])
+    last = acts[-1].get("action") if acts else None
+    raise_count = sum(a.get("action") in ("raise", "all_in") for a in acts)
+    bb = big_blind(state)
+    max_bet = max((int(a.get("amount") or 0) for a in acts
+                   if a.get("action") in ("raise", "all_in")), default=0)
+    board = list(state.get("community_cards", []))
+    pos = get_position(state) if player["seat"] == state.get("seat_to_act") else None
+    # Position is only a light adjustment; ranges remain intentionally broad.
+    bb_seat = next((e.get("seat") for e in state.get("action_log", [])
+                    if e.get("action") == "big_blind"), None)
+    if bb_seat is not None:
+        seats = sorted(p["seat"] for p in state.get("players", []))
+        relative = (seats.index(player["seat"]) - seats.index(bb_seat)) % len(seats)
+        early = len(seats) >= 4 and relative <= len(seats) - 4 and relative != 0
+    else:
+        early = False
+    looseness = max(-0.3, min(0.55, style["looseness"] - 0.45))
+    aggressive = style["aggression"]
+    candidates, weights = [], []
+    for a, b, label in HOLES:
+        if a in blocked or b in blocked:
+            continue
+        strength = hand_prior(label)
+        # Preserve weak and unusual hands: no tiny 0.025 prior.
+        weight = max(0.15, strength * (1 + looseness * (1.3 if strength < 1.1 else 0.4)))
+        if early:
+            weight *= 0.82 if strength < 1.05 else 1.08
+        if raise_count:
+            weight *= max(0.26, 0.85 + 0.26 * (strength - 1.0))
+            weight *= max(0.35, 1 + 0.22 * (raise_count - 1) * (strength - 1.0))
+            weight *= 0.85 + 0.50 * aggressive
+        if max_bet >= 7 * bb:
+            weight *= max(0.45, 0.90 + 0.14 * (strength - 1.0))
+        if last == "call":
+            weight *= 0.90 if strength > 2.0 else 1.07
+        if board and last in ("raise", "all_in", "call"):
+            category = made_category((a, b) + tuple(board))
+            draws = draw_potential((a, b) + tuple(board), len(board))
+            if last in ("raise", "all_in"):
+                weight *= (0.65 + 0.32 * min(4, category) + 0.23 * draws)
+            else:
+                weight *= (0.68 + 0.26 * min(3, category) + 0.23 * draws)
+        candidates.append((a, b))
+        weights.append(max(0.0001, weight))
+    return candidates, list(accumulate(weights))
+
+
+def sample_hole(rng, dead):
+    """Weighted sampling without sharing cards among opponents."""
+    candidates, cumulative = rng
+    if not candidates:
+        return None
+    for _ in range(24):
+        index = bisect_left(cumulative, random.random() * cumulative[-1])
+        a, b = candidates[min(index, len(candidates) - 1)]
+        if a not in dead and b not in dead:
+            return (a, b)
+    # Rare multiway collision fallback keeps ranges valid.
+    valid = [combo for combo in candidates if combo[0] not in dead and combo[1] not in dead]
+    return random.choice(valid) if valid else None
+
+
+def showdown_equity(state):
+    """Estimate probability of winning (split pots counted proportionally).
+
+    Loop in batches until the CPU budget expires, to use remaining time.
+    The limit is below the engine's 2-second decision deadline.
+    """
+    board = tuple(state.get("community_cards", []))
+    hero = tuple(state["your_cards"])
+    villains = [p for p in state.get("players", [])
+                if p.get("seat") != state.get("seat_to_act") and not p.get("is_folded")]
+    if not villains:
+        return 1.0, 0, 0.0
+    deadline = time.perf_counter() + EQUITY_BUDGET_SECONDS
+    blocked = set(hero + board)
+    ranges = [weighted_range(state, p, blocked) for p in villains]
+    hero_obj = [CARD[c] for c in hero]
+    board_obj = [CARD[c] for c in board]
+    # Spend more simulations on heads-up; multiway outcomes cost more to assess.
+    cap = min(MAX_MONTE_CARLO, 550 if len(villains) == 1
+              else 380 if len(villains) == 2 else 260)
+    win_equity, trials = 0.0, 0
+    while trials < cap and time.perf_counter() < deadline:
+        for _ in range(min(32, cap - trials)):
+            dead = set(blocked)
+            opponents = []
+            for rng in ranges:
+                hole = sample_hole(rng, dead)
+                if hole is None:
+                    break
+                opponents.append(hole)
+                dead.update(hole)
+            if len(opponents) != len(villains):
+                continue
+            future = random.sample([x for x in DECK if x not in dead], 5 - len(board))
+            full_board = board_obj + [CARD[x] for x in future]
+            hero_score = eval7.evaluate(hero_obj + full_board)
+            villain_scores = [eval7.evaluate([CARD[x], CARD[y]] + full_board)
+                              for x, y in opponents]
+            best = max([hero_score] + villain_scores)
+            if hero_score == best:
+                win_equity += 1 / (1 + sum(score == hero_score for score in villain_scores))
+            trials += 1
+        if time.perf_counter() >= deadline:
+            break
+    if not trials:
+        return 0.0, 0, 1.0
+    equity = win_equity / trials
+    uncertainty = math.sqrt(max(0.0001, equity * (1 - equity)) / trials)
+    return equity, trials, uncertainty
+
+
+def raise_to(state, fraction):
+    """Offer a legal TOTAL street bet, never a raise-by amount."""
+    stack = int(state.get("your_stack", 0))
+    owed = int(state.get("amount_owed", 0))
+    own_bet = int(state.get("your_bet_this_street", 0))
+    max_to = own_bet + stack
+    min_to = int(state.get("min_raise_to", 0))
+    if stack <= owed or max_to < min_to:
+        return None
+    base = int(state.get("current_bet", 0))
+    target = max(min_to, base + int(max(1, int(state.get("pot", 0))) * fraction))
+    if target > max_to:
+        target = max_to
+    if target <= base:
+        return None
+    if target == max_to:
+        return {"action": "all_in"}
+    return {"action": "raise", "amount": target}
+
+
+def mixed_choice(candidates, temperature):
+    """Entropy-regularized action selection from [({action}, EV)].
+
+    Exp((EV - max_EV)/temperature) assigns most weight to profitable actions
+    but retains several plausible choices to reduce predictability.
+    """
+    ceiling = max(v for _, v in candidates)
+    weights = [math.exp(max(-25, (v - ceiling) / max(1.0, temperature)))
+               for _, v in candidates]
+    total = sum(weights)
+    x = random.random() * total
+    for (action, _), w in zip(candidates, weights):
+        x -= w
+        if x <= 0:
+            return action
+    return candidates[-1][0]
+
+
+def postflop_v4(state):
+    equity, trials, stderr = showdown_equity(state)
+    owed = min(int(state.get("amount_owed", 0)), int(state.get("your_stack", 0)))
+    stack = int(state.get("your_stack", 0))
+    pot = max(1, int(state.get("pot", 0)))
+    opponents = [p for p in state.get("players", [])
+                 if p.get("seat") != state.get("seat_to_act") and not p.get("is_folded")]
+    n = len(opponents)
+    # Multiway opponents and future action increase risk; use confidence shrinkage.
+    conservative = max(0.0, equity - min(0.07, 0.7 * stderr)
+                       - 0.012 * max(0, n - 1))
+    pot_odds = owed / (pot + owed) if owed else 0.0
+    # Check/call EV is approximate; future betting and side pots are not solved.
+    call_ev = conservative * (pot + owed) - owed
+    if owed > 0 and call_ev <= 0:
+        return {"action": "fold"}
+    # A sampled 20%-equity hand facing a 10% pot-odds call should usually call,
+    # but a 90%-equity hand may be worth raising depending on fold/call profiles.
+    options = []
+    if owed:
+        options.append(({"action": "call"}, call_ev))
+    else:
+        options.append(({"action": "check"}, conservative * pot * 0.18))
+
+    # Probabilities of opponent folds are smooth (never asserted as facts).
+    fold_rates = [player_style(p["bot_id"])["fold"] for p in opponents]
+    # A call is not a guaranteed showdown. Estimate extra value conservatively.
+    for fraction in (0.42, 0.78):
+        action = raise_to(state, fraction)
+        if action is None or any(action == a for a, _ in options):
+            continue
+        if action["action"] == "all_in":
+            amount_in = stack
+        else:
+            amount_in = action["amount"] - int(state.get("your_bet_this_street", 0))
+        extra = amount_in - owed
+        if extra <= 0:
+            continue
+        # Folds become more likely with bet size, but multiway all-fold is rare.
+        folds = [max(0.06, min(0.75, f + 0.10 * (fraction - 0.4))) for f in fold_rates]
+        all_fold = math.prod(folds)
+        future_calls = max(0.65, (1 - all_fold) * min(2, n))
+        # EV when called approximates multiway contest for more chips.
+        called_ev = conservative * (pot + amount_in + extra * future_calls) - amount_in
+        raise_ev = all_fold * pot + (1 - all_fold) * called_ev
+        # Avoid aggressive raises merely because of noisy Monte Carlo draws.
+        raise_ev -= min(pot * 0.035, 1.1 * stderr * pot)
+        options.append((action, raise_ev))
+
+    # Temperature is proportional to pot, to mix competitive actions.
+    # No mandatory bluffs: they need positive estimated EV.
+    base_ev = max(v for _, v in options)
+    chosen = [(a, v) for a, v in options if v >= base_ev - max(4.0, 0.07 * pot)]
+    temperature = max(2.0, pot * 0.032)
     if owed == 0:
-        if made >= 4:
-            return act(state, choose([("raise", 0.75), ("check", 0.25)]), bb, max(2, 0.70 * pot / bb))
-        if made >= 2:
-            return act(state, choose([("raise", 0.40), ("check", 0.60)]), bb, max(2, 0.45 * pot / bb))
-        return {"action": "check"}
-    price = owed / (pot + owed)
-    if made >= 4:
-        return act(state, choose([("raise", 0.60), ("call", 0.40)]), bb, max(2, 0.70 * pot / bb))
-    if made >= 2 and price <= 0.40:
-        return {"action": "call"}
-    if made == 1 and price <= 0.17:
-        return {"action": "call"}
-    if flush_draw and price <= 0.18:
-        return {"action": "call"}
-    return {"action": "fold"}
+        return mixed_choice(chosen, temperature)
+    # If call or raise has positive EV, never include a dominated fold.
+    return mixed_choice(chosen, temperature)
+
+
+def postflop(state):
+    """Range-based Monte Carlo equity, pot odds and randomized EV actions."""
+    return postflop_v4(state)
 
 
 def decide(state):
     """Required entry point: one action per call, under two seconds."""
     observe_opponents(state)
+    learn_table(state)
     if state.get("street") == "preflop":
         return preflop(state)
     return postflop(state)
