@@ -70,6 +70,25 @@ class V6Tests(unittest.TestCase):
             three_bet = bot.pot_reraise(s)
             self.assertTrue(480 <= three_bet["amount"] <= 520)
 
+    def test_check_raise_requires_same_street_check(self):
+        from unittest.mock import patch
+        s = state(["Ah", "Kh"], ["Qh", "Jh", "Th"],
+                  pot=400, owed=100, current_bet=100, minimum=200)
+        s["action_log"] += [
+            {"seat": 0, "action": "check", "amount": 0},
+            {"seat": 1, "action": "raise", "amount": 100},
+        ]
+        bot.CHECKED_HAND = s["hand_id"]
+        bot.CHECKED_STREETS = {(s["hand_id"], s["street"])}
+        with patch.object(bot, "showdown_equity", return_value=(1.0, 550, 0.0)):
+            with patch.object(bot.random, "random", return_value=0.0):
+                move = bot.postflop_v6(s)
+                self.assertEqual(move["action"], "raise")
+                self.assertTrue(240 <= move["amount"] <= 260)
+                bot.CHECKED_STREETS = set()
+                without_check = bot.postflop_v6(s)
+                self.assertEqual(without_check["action"], "call")
+
     def test_free_weak_hand_checks(self):
         s = state(["8s", "9h"], ["2h", "4c", "Ks", "Ah", "Ad"])
         started = time.perf_counter()
