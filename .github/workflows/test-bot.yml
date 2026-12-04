@@ -22,3 +22,11 @@ jobs:
         run: python -m py_compile bot.py tests/test_bot.py
       - name: Run strategy regression tests
         run: python tests/test_bot.py
+      - name: FullHouse end-to-end match (v6 vs v5)
+        run: |
+          git clone --depth 1 https://github.com/mbatv/fullhouse-engine.git /tmp/fullhouse-engine
+          mkdir -p /tmp/fullhouse-engine/bots/abel-v6 /tmp/fullhouse-engine/bots/abel-v5
+          cp bot.py /tmp/fullhouse-engine/bots/abel-v6/bot.py
+          curl -fL https://raw.githubusercontent.com/abelflockopops8/poker-bot/abel-adaptive-streets-v5/bot.py -o /tmp/fullhouse-engine/bots/abel-v5/bot.py
+          cd /tmp/fullhouse-engine
+          python sandbox/match.py bots/abel-v6/bot.py bots/abel-v5/bot.py --hands 100 --seed 42
