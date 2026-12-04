@@ -1,0 +1,84 @@
+"""Smoke/regression tests for Abel Fullhouse Pokerbot v6.
+
+Run locally in the FullHouse environment:
+    python3 tests/test_bot.py
+"""
+import sys
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bot
+
+
+def state(hero, board, *, pot=600, owed=0, current_bet=0, minimum=100):
+    return {
+        "type": "action_request", "hand_id": "test_match_h0001",
+        "street": {3: "flop", 4: "turn", 5: "river"}[len(board)],
+        "seat_to_act": 0, "pot": pot, "community_cards": board,
+        "your_cards": hero, "your_stack": 9800, "your_bet_this_street": 0,
+        "current_bet": current_bet, "min_raise_to": minimum,
+        "amount_owed": owed, "can_check": owed == 0,
+        "action_log": [
+            {"seat": 0, "action": "small_blind", "amount": 50},
+            {"seat": 1, "action": "big_blind", "amount": 100},
+        ],
+        "match_action_log": [],
+        "players": [
+            {"seat": 0, "bot_id": "Abel", "stack": 9800,
+             "bet_this_street": 0, "is_folded": False, "is_all_in": False},
+            {"seat": 1, "bot_id": "Opponent", "stack": 9800,
+             "bet_this_street": current_bet, "is_folded": False, "is_all_in": False},
+        ],
+    }
+
+
+class V6Tests(unittest.TestCase):
+    def test_preflop_169_class_partition(self):
+        for p in bot.RANGES:
+            tiers = bot.RANGES[p]
+            self.assertEqual(set.union(*[tiers[k] for k in tiers]), bot.ALL_HANDS)
+            self.assertEqual(sum(map(len, tiers.values())), 169)
+
+    def test_nuts_and_board_revaluation(self):
+        nuts = bot.board_relative_report(["Ah", "Kh"], ["Qh", "Jh", "Th"])
+        self.assertTrue(nuts["nuts"])
+        self.assertEqual(nuts["category"], 8)
+        report = bot.hand_evaluation(
+            state(["Qh", "Qs"], ["2d", "7c", "Jh", "Qd"]))
+        self.assertGreater(report["improvement"], 0)
+
+    def test_real_flush_and_straight_draw_outs(self):
+        outs, probability = bot.real_draw_outs(["As", "Qs"], ["2s", "7s", "Kd"])
+        self.assertGreaterEqual(outs, 9)
+        self.assertGreater(probability, 0.30)
+        outs, _ = bot.real_draw_outs(["7h", "8h"], ["5h", "6d", "2s"])
+        self.assertGreaterEqual(outs, 8)
+        self.assertEqual(bot.real_draw_outs(
+            ["8s", "9h"], ["2h", "4c", "Ks", "Ah", "Ad"])[0], 0)
+
+    def test_bet_sizing(self):
+        s = state(["As", "Qs"], ["2s", "7s", "Kd"], pot=600)
+        for _ in range(10):
+            half = bot.pot_bet(s, 0.50)
+            two_thirds = bot.pot_bet(s, 2/3)
+            self.assertTrue(285 <= half["amount"] <= 315)
+            self.assertTrue(380 <= two_thirds["amount"] <= 420)
+        s["amount_owed"], s["current_bet"], s["min_raise_to"] = 200, 200, 400
+        for _ in range(10):
+            three_bet = bot.pot_reraise(s)
+            self.assertTrue(480 <= three_bet["amount"] <= 520)
+
+    def test_free_weak_hand_checks(self):
+        s = state(["8s", "9h"], ["2h", "4c", "Ks", "Ah", "Ad"])
+        started = time.perf_counter()
+        move = bot.decide(s)
+        elapsed = time.perf_counter() - started
+        self.assertEqual(move["action"], "check")
+        # Accounting for slow CI runners, this is a warning, not a hard fail.
+        print("weak-hand decision time: %.3f seconds" % elapsed)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
