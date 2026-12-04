@@ -663,12 +663,11 @@ def postflop_v4(state):
     pot_odds = owed / (pot + owed) if owed else 0.0
     # Check/call EV is approximate; future betting and side pots are not solved.
     call_ev = conservative * (pot + owed) - owed
-    if owed > 0 and call_ev <= 0:
-        return {"action": "fold"}
-    # A sampled 20%-equity hand facing a 10% pot-odds call should usually call,
-    # but a 90%-equity hand may be worth raising depending on fold/call profiles.
+    # Include folding as a zero-EV alternative against a bet.
+    # This leaves room for +EV bluffs when call EV is negative.
     options = []
     if owed:
+        options.append(({"action": "fold"}, 0.0))
         options.append(({"action": "call"}, call_ev))
     else:
         options.append(({"action": "check"}, conservative * pot * 0.18))
@@ -698,15 +697,16 @@ def postflop_v4(state):
         raise_ev -= min(pot * 0.035, 1.1 * stderr * pot)
         options.append((action, raise_ev))
 
-    # Temperature is proportional to pot, to mix competitive actions.
-    # No mandatory bluffs: they need positive estimated EV.
-    base_ev = max(v for _, v in options)
-    chosen = [(a, v) for a, v in options if v >= base_ev - max(4.0, 0.07 * pot)]
-    temperature = max(2.0, pot * 0.032)
-    if owed == 0:
-        return mixed_choice(chosen, temperature)
-    # If call or raise has positive EV, never include a dominated fold.
-    return mixed_choice(chosen, temperature)
+    # Temperature is proportional to pot and selects among near-optimal EVs.
+    best_ev = max(v for _, v in options)
+    tolerance = max(3.0, 0.06 * pot)
+    chosen = [(a, v) for a, v in options if v >= best_ev - tolerance]
+    # Avoid random negative-EV calls/raises when folding is best.
+    if owed and best_ev <= 0.0:
+        return {"action": "fold"}
+    if owed and best_ev > tolerance:
+        chosen = [(a, v) for a, v in chosen if a["action"] != "fold"]
+    return mixed_choice(chosen, max(2.0, pot * 0.030))
 
 
 def postflop(state):
