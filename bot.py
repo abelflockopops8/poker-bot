@@ -637,8 +637,11 @@ def weighted_range(state, player, blocked):
             weight *= max(0.26, 0.85 + 0.26 * (strength - 1.0))
             weight *= max(0.35, 1 + 0.22 * (raise_count - 1) * (strength - 1.0))
             weight *= 0.85 + 0.50 * aggressive
-        if max_bet >= 7 * bb:
-            weight *= max(0.45, 0.90 + 0.14 * (strength - 1.0))
+        # Size of the largest raise contributes continuously to strength
+        # rather than jumping abruptly when it crosses seven blinds.
+        if max_bet:
+            pressure = math.tanh(max_bet / max(1.0, 5.0 * bb))
+            weight *= max(0.48, 1.0 + 0.18 * pressure * (strength - 1.15))
         if last == "call":
             weight *= 0.90 if strength > 2.0 else 1.07
         if board and last in ("raise", "all_in", "call"):
@@ -927,6 +930,10 @@ def calibrated_fold_chance(state, opponents, resistance):
     """
     probabilities = []
     for p in opponents:
+        if p.get("is_all_in"):
+            # A committed player cannot fold to additional betting.
+            probabilities.append(0.0)
+            continue
         st = player_style(p["bot_id"])
         sample = min(1.0, st["observations"] / 35)
         f = 0.23 * (1 - sample) + min(0.55, st["fold"]) * sample
