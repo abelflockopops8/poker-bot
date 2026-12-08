@@ -15,15 +15,13 @@ jobs:
           python-version: "3.10"
       - name: Assemble unchanged Abel v8 strategy with Chipzen adapter
         run: cp bot.py chipzen_upload/v8_strategy.py
-      - name: Install Python SDK and native evaluator for conformance checks
+      - name: Install allowed Chipzen SDK for conformance checks
         run: |
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install 'Cython<3'
-          python -m pip install eval7==0.1.7 --no-build-isolation
+          python -m pip install --upgrade pip
           python -m pip install 'chipzen-bot~=0.6'
       - name: Compile and validate protocol
         run: |
-          python -m py_compile chipzen_upload/bot.py chipzen_upload/v8_strategy.py
+          python -m py_compile chipzen_upload/bot.py chipzen_upload/v8_strategy.py chipzen_upload/eval7.py
           chipzen-sdk validate chipzen_upload
           chipzen-sdk validate chipzen_upload --check-connectivity
       - name: Build Chipzen upload container
