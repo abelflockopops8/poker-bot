@@ -1,2 +1,1 @@
 chipzen-bot~=0.6
-eval7==0.1.7
