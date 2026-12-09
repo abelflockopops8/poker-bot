@@ -1,0 +1,57 @@
+name: Validate Abel v9 tournament bot
+on:
+  push:
+    branches: [abel-opponent-aware-v9]
+  workflow_dispatch:
+jobs:
+  fullhouse:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install native eval7
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install 'Cython<3'
+          python -m pip install eval7==0.1.7 --no-build-isolation
+      - name: Syntax and model-regression smoke tests
+        run: |
+          python -m py_compile bot.py
+          python - <<'PY'
+          import bot
+          events=[
+            {'seat':0,'action':'raise','amount':250},
+            {'seat':1,'action':'call','amount':150},
+            {'seat':1,'action':'check','amount':0},
+            {'seat':0,'action':'raise','amount':250},
+            {'seat':1,'action':'call','amount':250},
+          ]
+          inferred=bot.v9_replay_actions(events,[0,1],dealer=0,bb=100)
+          assert [x[1] for x in inferred]==[0,0,1,1,1],inferred
+          for street in (0,1,2,3):
+              x=bot.v9_response('unknown',street,0.22)
+              assert abs(sum(x)-1)<1e-8 and min(x)>=0
+          assert len(bot.ALL_HANDS)==169
+          print('Preflop ranges, betting-round replay and shrinkage: passed')
+          PY
+      - name: FullHouse actual matches
+        run: |
+          git clone --depth 1 https://github.com/mbatv/fullhouse-engine.git /tmp/fh
+          mkdir -p /tmp/fh/bots/abel-v9 /tmp/fh/bots/abel-v8
+          cp bot.py /tmp/fh/bots/abel-v9/bot.py
+          curl -fL https://raw.githubusercontent.com/abelflockopops8/poker-bot/abel-interconnected-decisions-v8/bot.py -o /tmp/fh/bots/abel-v8/bot.py
+          cd /tmp/fh
+          python - <<'PY'
+          from sandbox.match import run_match
+          tests=[
+            ('heads_up',{'Abel-v9':'bots/abel-v9','Abel-v8':'bots/abel-v8'},100,42),
+            ('multiway',{'Abel-v9':'bots/abel-v9','V8-1':'bots/abel-v8','V8-2':'bots/abel-v8','V8-3':'bots/abel-v8'},20,786),
+          ]
+          for name,paths,hands,seed in tests:
+              result=run_match('test_'+name,paths,n_hands=hands,seed=seed)
+              assert all(not errs for errs in result['bot_errors'].values()),result['bot_errors']
+              assert result['n_hands']>0
+              print(name,result['n_hands'],'hands',result['final_stacks'],'errors:',result['bot_errors'])
+          PY
