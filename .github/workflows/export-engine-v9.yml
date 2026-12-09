@@ -1,0 +1,18 @@
+name: Export FullHouse reference engine for local benchmarking
+on:
+  push:
+    branches: [abel-opponent-aware-v9]
+  workflow_dispatch:
+jobs:
+  export-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch engine
+        run: |
+          git clone --depth 1 https://github.com/mbatv/fullhouse-engine.git engine_ref
+          tar -czf fullhouse-reference.tgz -C engine_ref engine sandbox
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FullHouse-reference-engine
+          path: fullhouse-reference.tgz
+          retention-days: 7
